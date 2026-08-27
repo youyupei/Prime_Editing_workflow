@@ -1,8 +1,11 @@
 # Read structure:
 # GTACCTAGCGTGACGATCCGCGTCTCGATTC + Reporter(RC)+Barcode(RC)+AAA
+#
+# The right-hand AAA is NOT checked.
+# Only the left flanking sequence is required.
 
 from fast_edit_distance import edit_distance
-from collections import Counter, defaultdict, namedtuple
+from collections import Counter, namedtuple
 from multiprocessing import Pool, cpu_count
 from tqdm import tqdm
 import pandas as pd
@@ -10,7 +13,6 @@ import sys
 import gzip
 import io
 from functools import partial
-import subprocess
 import argparse
 
 pegRNA = namedtuple("pegRNA", ["wt_reporter", "mut_reporter", "sequence_name"])
@@ -22,7 +24,6 @@ def parse_arguments():
     parser.add_argument("-f", "--fastq", required=True, help="Path to the input FASTQ file (gzipped).")
     parser.add_argument("-o", "--output", required=True, help="Path to the output file.")
     parser.add_argument("--fix_left", default="AGGAATTC", help="Left flanking sequence.")
-    parser.add_argument("--fix_right", default="AAA", help="Right flanking sequence.")
     parser.add_argument("--threads", type=int, default=cpu_count(), help="Number of threads to use.")
     parser.add_argument("--max_ed", type=int, default=4, help="Maximum edit distance allowed for reporter matching.")
     return parser.parse_args()
@@ -80,7 +81,7 @@ def parse_fastq_chunks(file, chunk_size=1_000_000):
     if chunk:  # yield any remaining sequences
         yield chunk
 
-def process_chunk(chunk, barcode_reporter_map, barcode_length, reporter_length, fix_left, fix_right, max_ed):
+def process_chunk(chunk, barcode_reporter_map, barcode_length, reporter_length, fix_left, max_ed):
     results = Counter()
     rst_count_mut = Counter()
     rst_count_wt = Counter()
@@ -93,18 +94,10 @@ def process_chunk(chunk, barcode_reporter_map, barcode_length, reporter_length, 
         if start_idx == -1:
             results['Invalid_flanking'] += 1
             continue
-        end_idx = seq.rfind(fix_right)
-        if end_idx == -1:
-            results['Invalid_polyA'] += 1
-            continue
-        if start_idx != -1 and end_idx != -1 and end_idx - start_idx < 70:
-            results['Invalid_flanking_polyA_dist'] += 1
-            continue
-        else:
-            # Trim the flanking sequences
-            seq = seq[start_idx + len(fix_left): end_idx]
+        # Everything after the left flank is retained; the right-hand AAA is not checked.
+        seq = seq[start_idx + len(fix_left):]
         # Extract 3 potential reporter and  barcode pairs (to allow for 1 shifts in reportor (the barcode is after the reporter))
-        shifts = [0, -1, 1] # No shift for now
+        shifts = [0, -1, 1] # allow for 1 nt shift in reporter sequence to account for potential indels
         potential_pairs = [(seq[:reporter_length + shift], seq[reporter_length + shift: reporter_length + shift + barcode_length]) for shift in shifts]
         # Exact match version
         barcode_found = False
@@ -153,7 +146,6 @@ if __name__ == "__main__":
         barcode_length=barcode_length,
         reporter_length=reporter_length,
         fix_left=args.fix_left,
-        fix_right=args.fix_right,
         max_ed=args.max_ed
     )
 
