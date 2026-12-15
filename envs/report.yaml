@@ -1,0 +1,15 @@
+# demux_bam_report.Rmd
+channels:
+  - conda-forge
+dependencies:
+  - r-base=4.4
+  - r-rmarkdown
+  - r-knitr
+  - r-kableextra
+  - r-dplyr
+  - r-readr
+  - r-tidyr
+  - r-purrr
+  - r-ggplot2
+  - r-desctools
+  - pandoc

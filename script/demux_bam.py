@@ -1,38 +1,44 @@
-# BAM-based counterpart of demux.py.
+# BAM-based successor of the FASTQ-based demux.py (removed).
 #
-# Input is R1 aligned (bwa mem, soft-clipping) to the library's FINAL_OLIGO sequences,
-# one reference contig per oligo, named by BARCODE_USED (see Kinase_project/mapping.smk
-# and scripts/make_oligo_fasta.py). The alignment places every read base in oligo
-# coordinates, so the barcode / reporter / extension windows are read off directly
-# instead of being located by flank search and fixed offsets.
+# Input is R1 aligned (bowtie2 --local, soft-clipping) to the library's FINAL_OLIGO
+# sequences with intended and PAM sites masked as N, one reference contig per oligo,
+# named by BARCODE_USED (see ../Snakefile and make_oligo_reference.py). The alignment
+# places every read base in oligo coordinates, so the barcode / reporter / extension
+# windows are read off directly instead of being located by flank search and fixed
+# offsets. Base calls are compared against the unmasked oligo sequence from
+# <reference>.oligos.tsv, never against the BAM's (masked) reference.
 #
 # Oligo layout (forward strand, as in the BAM):
 #   FWDprimer + spacer + Splitter + extension + polyT + barcode(12) + reporter(70)
 #   + BsmBI(GAATCGAGACG) + revprimer(20)
 # FINAL_OLIGO carries the WT reporter, so the intended edit shows up as mismatches.
 # In the real construct the reporter is followed by vector, not the BsmBI adapter,
-# so bwa soft-clips right after the reporter; a mismatch in the last few reporter
+# so the aligner soft-clips right after the reporter; a mismatch in the last few reporter
 # bases can pull that clip into the reporter (rescued below, --max_rep_clip_rescue).
 #
 # Per oligo:
-#   1. PAM / incidental RTT edits -- positions where the extension track differs from
-#      mut_reporter while wt_reporter agrees with it, as in demux.py -- are masked out
-#      of all calls. Where the track differs from mut_reporter at an *intended* site
-#      instead (wt, mut and the track all differ), FINAL_OLIGO is what was synthesized,
-#      so the track's base replaces mut_reporter's as the expected edit; those
-#      positions are listed in rtt_corrected_sites.
+#   1. Site roles come from make_oligo_reference.py's <reference>.sites.tsv: PAM /
+#      incidental RTT edits (role masked) are left out of all calls; intended sites
+#      carry the expected edited base, which is the extension's rather than
+#      mut_reporter's where the two disagree (listed in rtt_corrected_sites).
 #   2. The whole reporter is piled up; non-intended, non-masked positions whose
 #      non-reference frequency passes --min_alt_reads / --min_alt_af are called
-#      unintended edits. Bases (and insertions with any base) below --min_baseq are not
-#      counted as non-reference. The extension window (extension_loc_in_rep) no longer
+#      unintended edits. Only this site calling uses the stringent --min_baseq_unintended
+#      (default 40): bases (and insertions with any base) below it are not counted as
+#      non-reference, since a single read's sequencing error must not become an edit. The extension window (extension_loc_in_rep) no longer
 #      limits the scan -- it covers only ~37 of the 70 reporter bases, so real edits
 #      outside it were invisible -- but each position is flagged with
 #      in_extension_window, since a change beside the RTT means something different
 #      from one at the reporter's edge.
 #   3. Each read is called jointly across all intended sites (wt != mut):
 #      MUT (all mut), WT (all ref), or Other; LowQual (any intended base below
-#      --min_baseq) is reported but left out of mut_freq. WT / MUT reads are then
-#      split by whether they are non-reference at any called unintended site:
+#      --min_baseq) is reported but left out of mut_freq. Kept lenient: edited bases get
+#      lower quality scores than WT ones, so a strict cut drops MUT reads preferentially
+#      and biases mut_freq down. All read-level assignment uses this lenient cut
+#      (--min_baseq, default 20). WT / MUT reads are then
+#      split by whether they are non-reference at any called unintended site (bases
+#      below --min_baseq count as N, insertions need --min_baseq; the sites themselves
+#      are called at the stringent cut):
 #      unedited, intended_only, unintended_only, intended_and_unintended. Masked
 #      (PAM / RTT) positions are never called, so they do not affect this split.
 #   4. Reads are collapsed into alleles -- distinct observed reporter sequences --
@@ -44,6 +50,7 @@
 # (BAM) coordinates, as shown by samtools / IGV.
 
 import argparse
+import os
 import sys
 from collections import Counter, defaultdict, namedtuple
 from multiprocessing import Pool, cpu_count
@@ -51,11 +58,17 @@ from multiprocessing import Pool, cpu_count
 import pandas as pd
 import pysam
 
-from demux import SCAFFOLD_ANCHOR, find_unintended_edit_positions
-
-BARCODE_LEN = 12
 PILEUP_KEYS = ["A", "C", "G", "T", "N", "del", "ins", "nonref"]
 READ_CATEGORIES = ["unedited", "intended_only", "unintended_only", "intended_and_unintended"]
+# Tags written to --bam_out. Lowercase, so they cannot clash with the aligner's own
+# (bowtie2 uses XS, XN, XM, XO, XG, YT, ...). Values are the names used in the count
+# tables, so a group of reads in IGV ("Group alignments by > tag") reads off directly
+# against a number. The definitions also go into the BAM header as @CO lines.
+BAM_TAGS = {
+    "fs": "filter status: used, or why the read was not -- the keys of <prefix>.read_stats.tsv",
+    "ic": "call at the intended sites (MUT/WT/Other/LowQual), as counted in <prefix>.intended.tsv; used reads only",
+    "rc": "read category (" + "/".join(READ_CATEGORIES) + "), as counted in <prefix>.intended.tsv; used WT/MUT reads only",
+}
 
 Oligo = namedtuple("Oligo", [
     "barcode", "sequence_name", "seq",
@@ -67,35 +80,18 @@ Oligo = namedtuple("Oligo", [
 ])
 
 
-def rtt_track(final_oligo, barcode_used, extension_loc_in_rep):
-    """The sequence the pegRNA's RTT writes into the reporter, taken from FINAL_OLIGO,
-    with the reporter offset it starts at. (None, None) if the oligo can't be parsed --
-    never guesses. Same parse as demux.find_unintended_edit_positions, which returns
-    only the positions."""
-    anchor = final_oligo.find(SCAFFOLD_ANCHOR)
-    if anchor == -1:
-        return None, None
-    start = anchor + len(SCAFFOLD_ANCHOR)
-    bc = final_oligo.find(barcode_used, start)
-    if bc == -1:
-        return None, None
-    try:
-        lo = int(extension_loc_in_rep.split("-")[0])
-    except (ValueError, AttributeError):
-        return None, None
-    return final_oligo[start:bc].rstrip("T"), lo
-
-
 def parse_arguments():
     parser = argparse.ArgumentParser(description="Call intended and unintended edits per oligo from an R1 -> FINAL_OLIGO BAM.")
     parser.add_argument("-b", "--bam", required=True, help="Sorted, indexed BAM (contigs named by BARCODE_USED).")
-    parser.add_argument("-r", "--reference", required=True, help="Reference table (TSV) with sequence_name, wt_reporter, mut_reporter, extension_loc_in_rep, BARCODE_USED, FINAL_OLIGO.")
+    parser.add_argument("-r", "--reference", required=True, help="Output prefix of make_oligo_reference.py: <reference>.oligos.tsv and <reference>.sites.tsv are read.")
     parser.add_argument("-o", "--output", required=True, help="Output prefix.")
+    parser.add_argument("--bam_out", help="Also write the input's mapped reads here, sorted and indexed, each tagged with what this run did with it (see BAM_TAGS) -- for checking the count tables against the alignments in IGV.")
     parser.add_argument("--threads", type=int, default=cpu_count(), help="Number of worker processes.")
-    parser.add_argument("--min_mapq", type=int, default=30, help="Minimum MAPQ. Reads below it map almost as well to another oligo, so the barcode they were assigned is not trustworthy.")
+    parser.add_argument("--min_mapq", type=int, default=2, help="Minimum MAPQ. Reads below it map equally well to another oligo (bowtie2 gives MAPQ 0-1 only to exact ties); anything else is left to the barcode check.")
     parser.add_argument("--max_bc_mismatch", type=int, default=1, help="Maximum mismatches + indel bases within the barcode window.")
     parser.add_argument("--max_rep_clip_rescue", type=int, default=3, help="If the alignment stops at most this many bases before the reporter end, fill them from the right soft-clip; otherwise the read is reporter_incomplete.")
-    parser.add_argument("--min_baseq", type=int, default=20, help="Bases below this quality count as N in the pileup, and a read with one at an intended site is LowQual (not called). Some sequence contexts get low-quality, near-random calls in most reads.")
+    parser.add_argument("--min_baseq", type=int, default=20, help="Base quality cut for all read-level assignment: a read with an intended-site base below this quality is LowQual (not called, left out of mut_freq), and bases below it count as N, not non-reference, when testing a read for called unintended sites. Keep lenient: edited bases score lower than WT ones, so a strict cut biases mut_freq down.")
+    parser.add_argument("--min_baseq_unintended", type=int, default=40, help="Base quality cut for calling unintended sites only: bases below this count as N in the reporter pileup, so they cannot support an unintended edit. Does not affect read-level assignment (--min_baseq).")
     parser.add_argument("--min_alt_reads", type=int, default=10, help="Minimum non-reference reads to call an unintended edit.")
     parser.add_argument("--min_alt_af", type=float, default=0.05, help="Minimum non-reference frequency to call an unintended edit.")
     parser.add_argument("--max_alleles", type=int, default=20, help="Report at most this many of the most common alleles per oligo; 0 writes no allele table.")
@@ -103,72 +99,49 @@ def parse_arguments():
     return parser.parse_args()
 
 
-def load_oligos(file):
-    df = pd.read_csv(file, sep="\t")
-    oligos = {}
-    n_corrected_sites = n_corrected_oligos = 0
-    for row in df.itertuples():
-        seq = row.FINAL_OLIGO.upper()
-        wt = row.wt_reporter.upper()
-        mut = row.mut_reporter.upper()
-        bc_start = seq.find(row.BARCODE_USED.upper())
-        rep_start = bc_start + BARCODE_LEN
-        rep_end = rep_start + len(wt)
-        if bc_start == -1 or seq[rep_start:rep_end] != wt or len(wt) != len(mut):
-            print(f"Warning: {row.BARCODE_USED} ({row.sequence_name}): reporter not found after the barcode in FINAL_OLIGO, skipped.", file=sys.stderr)
-            continue
-        try:
-            lo, hi = (int(x) for x in row.extension_loc_in_rep.split("-"))
-        except (ValueError, AttributeError):
-            print(f"Warning: {row.BARCODE_USED} ({row.sequence_name}): unparseable extension_loc_in_rep, skipped.", file=sys.stderr)
-            continue
-        # Reporter coordinates here; shifted to oligo coordinates once the RTT
-        # correction below has been applied.
-        by_rep = {k: (wt[k], mut[k]) for k in range(len(wt)) if wt[k] != mut[k]}
-        # FINAL_OLIGO is what was synthesized, so where the RTT writes a third base at
-        # an intended site (wt, mut and the track all differ) the cells receive the
-        # track's base, not mut_reporter's. Ordinary PAM sites have wt == mut, are not
-        # intended sites, and are left to the masking below.
-        track, track_lo = rtt_track(seq, row.BARCODE_USED.upper(), row.extension_loc_in_rep)
-        corrected_rep = set()
-        if track is not None:
-            for k, (wt_base, mut_base) in list(by_rep.items()):
-                if track_lo <= k < track_lo + len(track):
-                    track_base = track[k - track_lo]
-                    if track_base != mut_base and track_base != wt_base:
-                        by_rep[k] = (wt_base, track_base)
-                        corrected_rep.add(k)
-        n_corrected_sites += len(corrected_rep)
-        n_corrected_oligos += bool(corrected_rep)
+def load_oligos(prefix):
+    oligos_df = pd.read_csv(prefix + ".oligos.tsv", sep="\t", keep_default_na=False)  # "NA" is not a missing sequence_name
+    sites_df = pd.read_csv(prefix + ".sites.tsv", sep="\t")
+    intended, masked, corrected = defaultdict(dict), defaultdict(set), defaultdict(set)
+    for r in sites_df.itertuples():
+        # sites.tsv positions are 1-based; internal ones 0-based.
+        if r.role == "intended":
+            intended[r.barcode][r.pos - 1] = (r.wt_base, r.expected_base)
+            if r.rtt_corrected:
+                corrected[r.barcode].add(r.pos - 1)
+        else:
+            masked[r.barcode].add(r.pos - 1)
 
-        intended = {rep_start + k: v for k, v in by_rep.items()}
-        masked = {
-            rep_start + p
-            for p in find_unintended_edit_positions(wt, mut, row.extension_loc_in_rep, row.FINAL_OLIGO, row.BARCODE_USED)
-        } - intended.keys()
-        oligos[row.BARCODE_USED] = Oligo(
-            row.BARCODE_USED, row.sequence_name, seq,
-            bc_start, rep_start, rep_start, rep_end,
+    oligos = {}
+    for r in oligos_df.itertuples():
+        # The window the RTT writes over, in the reporter (not the extension's own place
+        # in the oligo).
+        lo, hi = (int(x) for x in r.extension_loc_in_rep.split("-"))
+        rep_start = r.reporter_start - 1
+        oligos[r.barcode] = Oligo(
+            r.barcode, r.sequence_name, r.oligo_seq,
+            r.barcode_start - 1, r.barcode_end, rep_start, r.reporter_end,
             rep_start + lo, rep_start + hi,
-            intended, masked, {rep_start + k for k in corrected_rep},
+            intended[r.barcode], masked[r.barcode], corrected[r.barcode],
         )
-    if n_corrected_oligos:
-        print(f"Note: mut_reporter and FINAL_OLIGO disagree about the edit at {n_corrected_sites} intended "
-              f"site(s) in {n_corrected_oligos} oligo(s); the base the pegRNA's RTT writes was used. "
+    n_corrected = sum(map(len, corrected.values()))
+    if n_corrected:
+        print(f"Note: mut_reporter and FINAL_OLIGO disagree about the edit at {n_corrected} intended "
+              f"site(s) in {sum(map(bool, corrected.values()))} oligo(s); the base the pegRNA's RTT writes was used. "
               f"See the rtt_corrected_sites column.", file=sys.stderr)
     return oligos
 
 
-def read_bases(read, start, end, min_baseq):
+def read_bases(read, start, end):
     """Map ref pos -> read base ('-' for a deletion) over [start, end), and collect
     inserted bases against the ref pos they follow (as a string, so the inserted
-    sequence itself is available for the allele table). Also returns the ref
-    positions whose base is below min_baseq, and the ref positions followed by an
-    insertion with any inserted base below min_baseq."""
+    sequence itself is available for the allele table). Also returns ref pos -> base
+    quality (deletions have none), and ref pos -> lowest quality among the bases
+    inserted after it, so callers can apply their own thresholds."""
     bases = {}
     ins = defaultdict(str)
-    lowq = set()
-    ins_lowq = set()
+    bq = {}
+    ins_minq = {}
     seq = read.query_sequence
     qual = read.query_qualities
     last_ref = None
@@ -179,8 +152,7 @@ def read_bases(read, start, end, min_baseq):
             if qpos is not None and last_ref is not None and read.query_alignment_start <= qpos < read.query_alignment_end:
                 if start <= last_ref < end:
                     ins[last_ref] += seq[qpos]
-                    if qual[qpos] < min_baseq:
-                        ins_lowq.add(last_ref)
+                    ins_minq[last_ref] = min(ins_minq.get(last_ref, qual[qpos]), qual[qpos])
             continue
         last_ref = rpos
         if start <= rpos < end:
@@ -188,9 +160,8 @@ def read_bases(read, start, end, min_baseq):
                 bases[rpos] = "-"
             else:
                 bases[rpos] = seq[qpos]
-                if qual[qpos] < min_baseq:
-                    lowq.add(rpos)
-    return bases, ins, lowq, ins_lowq
+                bq[rpos] = qual[qpos]
+    return bases, ins, bq, ins_minq
 
 
 def allele_string(bases, ins, start, end):
@@ -221,7 +192,18 @@ def site_call(p, counter, oligo, args):
     return depth, alt_af, call
 
 
-def process_oligo(bam, oligo, args):
+def read_category(call, nonref, called):
+    """Split of a WT / MUT read by whether it is non-reference at any called unintended
+    site; '' for other calls, which are not split."""
+    hit = bool(nonref & called)
+    if call == "WT":
+        return "unintended_only" if hit else "unedited"
+    if call == "MUT":
+        return "intended_and_unintended" if hit else "intended_only"
+    return ""
+
+
+def process_oligo(bam, oligo, args, out=None):
     stats = Counter()
     pileup = {p: Counter() for p in range(oligo.rep_start, oligo.rep_end)}
     calls = Counter()
@@ -232,23 +214,31 @@ def process_oligo(bam, oligo, args):
     signatures = Counter()
     first_int = min(oligo.intended) if oligo.intended else None
     last_int = max(oligo.intended) if oligo.intended else None
+    # (read, filter status, call, signature) for --bam_out; tagged once the read
+    # categories are known.
+    tagged = [] if out is not None else None
+
+    def drop(read, reason):
+        stats[reason] += 1
+        if tagged is not None:
+            tagged.append((read, reason, "", None))
 
     for read in bam.fetch(oligo.barcode):
         if read.is_secondary or read.is_supplementary:
-            stats["secondary_or_supplementary"] += 1
+            drop(read, "secondary_or_supplementary")
             continue
         if read.mapping_quality < args.min_mapq:
-            stats["low_mapq"] += 1
+            drop(read, "low_mapq")
             continue
         # Barcode must be fully aligned (not clipped) within the mismatch budget.
         if read.reference_start > oligo.bc_start or read.reference_end < oligo.bc_end:
-            stats["barcode_fail"] += 1
+            drop(read, "barcode_fail")
             continue
-        bases, ins, lowq, ins_lowq = read_bases(read, oligo.bc_start, oligo.rep_end, args.min_baseq)
+        bases, ins, bq, ins_minq = read_bases(read, oligo.bc_start, oligo.rep_end)
         bc_err = sum(bases[p] != oligo.seq[p] for p in range(oligo.bc_start, oligo.bc_end))
         bc_err += sum(len(ins[p]) for p in range(oligo.bc_start, oligo.bc_end - 1))
         if bc_err > args.max_bc_mismatch:
-            stats["barcode_fail"] += 1
+            drop(read, "barcode_fail")
             continue
 
         # Reporter 3' end, at the vector junction.
@@ -256,33 +246,38 @@ def process_oligo(bam, oligo, args):
         if gap > 0:
             right_clip = read.cigartuples[-1][1] if read.cigartuples[-1][0] == 4 else 0
             if gap > args.max_rep_clip_rescue or right_clip < gap:
-                stats["reporter_incomplete"] += 1
+                drop(read, "reporter_incomplete")
                 continue
             tail_start = read.query_alignment_end
             for i in range(gap):
                 bases[read.reference_end + i] = read.query_sequence[tail_start + i]
-                if read.query_qualities[tail_start + i] < args.min_baseq:
-                    lowq.add(read.reference_end + i)
+                bq[read.reference_end + i] = read.query_qualities[tail_start + i]
             stats["rescued"] += 1
 
         stats["used"] += 1
 
         nonref = set()
         for p, counter in pileup.items():
-            b = "N" if p in lowq else bases[p]
+            # Pileup counters (unintended-site calling): stringent cut.
+            b = "N" if bq.get(p, 99) < args.min_baseq_unintended else bases[p]
             counter["del" if b == "-" else b] += 1
-            has_ins = bool(ins[p]) and p not in ins_lowq
+            has_ins = bool(ins[p]) and ins_minq[p] >= args.min_baseq_unintended
             if has_ins:
                 counter["ins"] += 1
             if (b != oligo.seq[p] and b != "N") or has_ins:
                 counter["nonref"] += 1
+            # The read's own non-reference set (read category): lenient cut, like the
+            # intended call.
+            b = "N" if bq.get(p, 99) < args.min_baseq else bases[p]
+            has_ins = bool(ins[p]) and ins_minq[p] >= args.min_baseq
+            if (b != oligo.seq[p] and b != "N") or has_ins:
                 nonref.add(p)
 
         call = ""
         if oligo.intended:
             observed = [bases[p] for p in oligo.intended]
             has_ins = any(ins[p] for p in range(first_int, last_int))
-            if any(p in lowq for p in oligo.intended):
+            if any(bq.get(p, 99) < args.min_baseq for p in oligo.intended):
                 call = "LowQual"
             elif not has_ins and all(b == m for b, (_, m) in zip(observed, oligo.intended.values())):
                 call = "MUT"
@@ -291,7 +286,10 @@ def process_oligo(bam, oligo, args):
             else:
                 call = "Other"
             calls[call] += 1
-        signatures[(call, frozenset(nonref))] += 1
+        signature = (call, frozenset(nonref))
+        signatures[signature] += 1
+        if tagged is not None:
+            tagged.append((read, "used", call, signature))
 
         if args.max_alleles:
             alleles[(allele_string(bases, ins, oligo.rep_start, oligo.rep_end), call)] += 1
@@ -308,24 +306,41 @@ def process_oligo(bam, oligo, args):
     called = {p for p, c in pileup.items() if site_call(p, c, oligo, args)[2]}
     categories = Counter()
     for (call, nonref), n in signatures.items():
-        hit = bool(nonref & called)
-        if call == "WT":
-            categories["unintended_only" if hit else "unedited"] += n
-        elif call == "MUT":
-            categories["intended_and_unintended" if hit else "intended_only"] += n
+        category = read_category(call, nonref, called)
+        if category:
+            categories[category] += n
+
+    if tagged is not None:
+        # fetch() returns reads in coordinate order, so the chunk stays sorted.
+        for read, status, call, signature in tagged:
+            read.set_tag("fs", status, "Z")
+            if call:
+                read.set_tag("ic", call, "Z")
+            category = read_category(*signature, called) if signature else ""
+            if category:
+                read.set_tag("rc", category, "Z")
+            out.write(read)
     return oligo.barcode, stats, pileup, calls, top, categories
 
 
-def process_batch(barcodes):
+def chunk_path(i):
+    return f"{_args.bam_out}.chunk{i}.bam"
+
+
+def process_batch(batch):
+    i, barcodes = batch
     bam = pysam.AlignmentFile(_args.bam)
-    results = [process_oligo(bam, _oligos[bc], _args) for bc in barcodes]
+    out = pysam.AlignmentFile(chunk_path(i), "wb", header=_out_header) if _args.bam_out else None
+    results = [process_oligo(bam, _oligos[bc], _args, out) for bc in barcodes]
+    if out is not None:
+        out.close()
     bam.close()
     return results
 
 
-def _init_worker(oligos, args):
-    global _oligos, _args
-    _oligos, _args = oligos, args
+def _init_worker(oligos, args, out_header):
+    global _oligos, _args, _out_header
+    _oligos, _args, _out_header = oligos, args, out_header
 
 
 def fmt_sites(oligo):
@@ -344,16 +359,26 @@ if __name__ == "__main__":
         sys.exit(f"{len(mismatched)} BAM contig(s) differ in length from FINAL_OLIGO, e.g. {mismatched[0]} -- wrong reference table for this BAM?")
     unmapped = sum(s.unmapped for s in bam.get_index_statistics()) + bam.nocoordinate
     skipped_reads = sum(s.mapped for s in bam.get_index_statistics() if s.contig in unknown)
+    # Chunks get the input's header; the tag definitions are added once, at the merge
+    # (merge would otherwise concatenate every chunk's @CO lines).
+    chunk_header = final_header = None
+    if args.bam_out:
+        chunk_header = bam.header.to_dict()
+        final_header = bam.header.to_dict()
+        final_header["CO"] = final_header.get("CO", []) + [f"{tag}:Z = {desc}" for tag, desc in BAM_TAGS.items()] + [
+            "Unmapped reads, and reads on contigs not in the reference, are not included."]
+        final_header["PG"] = final_header.get("PG", []) + [{"ID": "demux_bam", "PN": "demux_bam.py", "CL": " ".join(sys.argv)}]
     bam.close()
 
     barcodes = [c for c in contig_len if c in oligos]
     n_batches = max(1, args.threads * 8)
     batches = [barcodes[i::n_batches] for i in range(n_batches)]
-    batches = [b for b in batches if b]
+    batches = list(enumerate(b for b in batches if b))
 
     total_stats = Counter(unmapped=unmapped, oligo_skipped=skipped_reads)
     rows_intended, rows_pileup, rows_alleles = [], [], []
-    with Pool(args.threads, initializer=_init_worker, initargs=(oligos, args)) as pool:
+    _init_worker(oligos, args, chunk_header)  # chunk_path() in the parent
+    with Pool(args.threads, initializer=_init_worker, initargs=(oligos, args, chunk_header)) as pool:
         for batch_result in pool.imap_unordered(process_batch, batches):
             for barcode, stats, pileup, calls, top_alleles, categories in batch_result:
                 oligo = oligos[barcode]
@@ -412,9 +437,21 @@ if __name__ == "__main__":
     pileup_df.to_csv(args.output + ".reporter_pileup.tsv", sep="\t", index=False)
     pileup_df[pileup_df.unintended_call].to_csv(args.output + ".unintended_edits.tsv", sep="\t", index=False)
     if args.max_alleles:
-        pd.DataFrame(rows_alleles).sort_values(["sequence_name", "barcode", "reads"],
-                                               ascending=[True, True, False]).to_csv(
+        # allele breaks ties in read count, so the order does not depend on the pandas version
+        pd.DataFrame(rows_alleles).sort_values(["sequence_name", "barcode", "reads", "allele"],
+                                               ascending=[True, True, False, True]).to_csv(
             args.output + ".alleles.tsv", sep="\t", index=False)
+
+    if args.bam_out:
+        # Each chunk is sorted, so a merge (not a sort) gives the final BAM.
+        chunks = [chunk_path(i) for i, _ in batches]
+        header_file = args.bam_out + ".header.bam"
+        with pysam.AlignmentFile(header_file, "wb", header=final_header):
+            pass
+        pysam.merge("-f", "-c", "-p", "--no-PG", "-h", header_file, "-@", str(args.threads), args.bam_out, *chunks)
+        pysam.index(args.bam_out)
+        for c in chunks + [header_file]:
+            os.remove(c)
 
     order = ["unmapped", "oligo_skipped", "secondary_or_supplementary", "low_mapq",
              "barcode_fail", "reporter_incomplete", "used", "rescued"]

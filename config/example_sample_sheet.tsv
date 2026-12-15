@@ -1,0 +1,4 @@
+sample	fastq	reference	sample_type	group
+plasmid_libA	/path/to/plasmid_libA_R1.fastq.gz	/path/to/Final_reference_a.txt	plasmid	libA
+treated_libA_rep1	/path/to/treated_libA_rep1_R1.fastq.gz	/path/to/Final_reference_a.txt		libA
+treated_libA_rep2	/path/to/treated_libA_rep2_R1.fastq.gz	/path/to/Final_reference_a.txt		libA

@@ -1,0 +1,20 @@
+# Snakemake profile for SLURM (Snakemake >= 8 with snakemake-executor-plugin-slurm).
+# Used by `bash run_pipeline.sh ... --slurm`, or directly:
+#   snakemake -s Snakefile --configfile my_config.yaml --profile profile/slurm
+# Each rule is submitted as its own job; memory, time and threads come from the rules in the Snakefile.
+# Partition, account and similar cluster settings go in default-resources below, for example:
+#   slurm_partition: regular
+#   slurm_account: my_account
+executor: slurm
+jobs: 50
+use-conda: true
+rerun-incomplete: true
+keep-going: true
+latency-wait: 60
+default-resources:
+    mem_mb: 8000
+    runtime: 120
+# Where the tool environments are built. Delete this line to use .snakemake/conda in the run
+# folder. If the compute nodes have no internet, build the environments once where there is some
+# (bash run_pipeline.sh --test --conda-prefix DIR) and point this at that folder:
+# conda-prefix: /path/to/shared/conda/envs

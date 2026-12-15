@@ -1,0 +1,45 @@
+# Only needed if you run Snakemake yourself; `bash run_pipeline.sh` writes this for you
+# (results/config_used.yaml). Copy this file, edit the two paths below, and run (from the
+# AnalysisPipeline folder):
+#   snakemake -s Snakefile --configfile my_config.yaml --use-conda --cores 8
+# See docs/quickstart.md for the full walk-through.
+
+# TSV with one row per sample (tab-separated, header required, no comment lines). Columns:
+#   sample       REQUIRED. a name of your choice; no spaces
+#   fastq        REQUIRED. full path to the R1 FASTQ (.fastq.gz)
+#   reference    REQUIRED. full path to the reference table of the library this sample was made from
+#   sample_type  optional (report only). write `plasmid` for a sample never exposed to the editor
+#   group        optional (report only). groups samples in the report
+# See config/example_sample_sheet.tsv (all columns) and config/example_sample_sheet_minimal.tsv.
+sample_sheet: /path/to/sample_sheet.tsv
+
+# Everything is written here (reference/, mapping/, demux_bam/, reports/). Created if missing.
+output_dir: /path/to/output
+
+# Optional: run only these samples from the sheet (default: all).
+# samples:
+#   - sample_1
+#   - sample_2
+
+# Optional settings (defaults shown). Uncomment to change.
+# make_report: true                # false: stop after the tables (no HTML report)
+# keep_tagged_bam: true            # false: delete each tagged BAM after use (saves disk)
+# keep_mapping_bam: true           # false: delete each mapping BAM after use (reruns map again)
+# preflight_reads: 20000           # reads per sample for the barcode check of the inputs (0 = skip)
+
+# Base-quality cuts.
+# min_baseq: 20                    # read-level cut: reads with an intended-site base below this are LowQual.
+#                                  # Keep lenient: edited bases score lower than unedited ones.
+# min_baseq_unintended: 40         # stricter cut used only to call unintended edits
+
+# Unintended-edit calling: a position is called if at least this many reads and this fraction differ.
+# min_alt_reads: 10
+# min_alt_af: 0.05
+# max_alleles: 20                  # most common alleles reported per oligo (0 = none)
+
+# Report: an oligo is "covered" when MUT + WT reads reach this; report figures use this frequency or higher.
+# report_min_assigned_reads: 20
+# report_min_alt_af: 0.05          # cannot be lower than min_alt_af
+
+# Keep a second set of calls beside the first (mapping is shared), e.g. with other thresholds:
+# demux_suffix: _strict

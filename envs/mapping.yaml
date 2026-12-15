@@ -1,0 +1,7 @@
+# bowtie2 + samtools: bowtie2_index, map_r1, mapping_stats
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - bowtie2=2.5.3
+  - samtools=1.21

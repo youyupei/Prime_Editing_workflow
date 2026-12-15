@@ -1,0 +1,923 @@
+---
+title: "demux_bam run report"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    df_print: paged
+    code_folding: hide
+    toc: true
+    toc_float: true
+params:
+  sample_sheet: NULL
+  output_dir: NULL
+  demux_subdir: "demux_bam"
+  samples: ""
+  min_assigned_reads: 20
+  min_alt_af: 0.05
+  qc_flags: ""
+---
+
+Run QC for the BAM-based edit calling in `AnalysisPipeline` (see the `Snakefile` there):
+reference table -> intended / PAM-site-masked oligo reference (`make_oligo_reference.py`) ->
+R1 mapped with `bowtie2 --local --np 0` -> per-read calls (`demux_bam.py`).
+
+Samples are grouped by the sample sheet's optional `group` column, or by reference library
+when there is none. A sample whose optional `sample_type` column is `plasmid` (never exposed to
+the editor) is the background for the unintended-edit calls of the other samples of its library. Within a group, samples are ordered by the share of reads used, worst first.
+
+```{r setup, echo=FALSE, warning=FALSE, message=FALSE}
+suppressPackageStartupMessages({
+  library(dplyr)
+  library(readr)
+  library(tidyr)
+  library(purrr)
+  library(ggplot2)
+  library(DescTools)
+  library(knitr)
+  library(kableExtra)
+})
+
+knitr::opts_chunk$set(warning = FALSE, message = FALSE)
+
+# When running chunks interactively there are no YAML params, so define them here,
+# from the same values as the workflow config (set the environment variables first).
+# Skipped during rmarkdown::render(), where the params binding is locked.
+if (interactive() && !isTRUE(getOption("knitr.in.progress"))) {
+  params <- list(
+    sample_sheet = Sys.getenv("DEMUX_BAM_SAMPLE_SHEET"),
+    output_dir = Sys.getenv("DEMUX_BAM_OUTPUT_DIR"),
+    demux_subdir = "demux_bam",
+    samples = "",
+    min_assigned_reads = 20,
+    min_alt_af = 0.05,
+    qc_flags = ""
+  )
+}
+
+reference_dir <- file.path(params$output_dir, "reference")
+mapping_dir <- file.path(params$output_dir, "mapping")
+demux_dir <- file.path(params$output_dir, params$demux_subdir)
+min_assigned_reads <- as.integer(params$min_assigned_reads)
+# Report-side non-reference frequency threshold for the barcode-level unintended figures:
+# sites below it are ignored there. Can only be stricter than demux_bam.py's --min_alt_af,
+# since weaker sites are not in unintended_edits.tsv.
+min_alt_af <- as.numeric(params$min_alt_af)
+
+# Sample sheets written on Windows carry a trailing \r on every line.
+strip_cr <- function(df) mutate(df, across(where(is.character), ~ sub("\r$", "", .x)))
+
+samples <- read_tsv(params$sample_sheet, show_col_types = FALSE, col_types = cols(.default = "c")) %>%
+  strip_cr() %>%
+  # the Snakefile's library key: the reference table's filename stem
+  mutate(library = tools::file_path_sans_ext(basename(reference)))
+if (nzchar(params$samples)) {
+  samples <- samples %>% filter(sample %in% strsplit(params$samples, ",")[[1]])
+}
+has_group <- "group" %in% names(samples)
+samples <- samples %>%
+  mutate(group = if (has_group) coalesce(na_if(group, ""), library) else library,
+         is_plasmid = if ("sample_type" %in% names(samples))
+           coalesce(sample_type == "plasmid", FALSE) else FALSE)
+
+# Plasmid samples (optional): the background for the unintended-edit calls of the other
+# samples of their library. Without any, every plasmid table, panel and sentence is left out.
+plasmid_samples <- samples %>% filter(is_plasmid) %>% select(sample, library)
+has_plasmid <- nrow(plasmid_samples) > 0
+# Short plasmid-specific phrase for the prose; empty without a plasmid.
+if_plasmid <- function(text) if (has_plasmid) text else ""
+
+n_samples <- nrow(samples)
+n_groups <- n_distinct(samples$group)
+# groups with at least one edited (non-plasmid) sample: the units barcodes are removed in
+n_edited_groups <- n_distinct(samples$group[!samples$is_plasmid])
+# Capped: with ~70 samples an uncapped height runs past 30 inches.
+per_sample_height <- min(26, max(4, n_samples * 0.25 + n_groups * 0.6))
+# One panel per sample: 3 columns once there are many samples.
+facet_ncol <- if (n_samples > 12) 3 else 2
+facet_height <- min(60, max(3, ceiling(n_samples / facet_ncol) * 1.8))
+
+# Character columns that readr would otherwise guess as logical (a column of only
+# "T" bases) or as numbers (barcodes / names that happen to be numeric).
+# Numeric and logical columns are named too: a sample without any called site has a
+# header-only unintended_edits.tsv, where readr would otherwise guess every column as character
+# and the tables of the samples could no longer be combined.
+site_cols <- cols(.default = col_guess(), barcode = "c", sequence_name = "c", ref = "c",
+                  top_alt = "c", wt_base = "c", expected_base = "c", mut_reporter_base = "c",
+                  notes = "c", intended_sites = "c", masked_sites = "c",
+                  rtt_corrected_sites = "c", role = "c",
+                  pos = "i", depth = "i", A = "i", C = "i", G = "i", T = "i", N = "i",
+                  del = "i", ins = "i", nonref = "i", alt_af = "d",
+                  in_extension_window = "l", unintended_call = "l")
+read_table <- function(path) read_tsv(path, show_col_types = FALSE, col_types = site_cols,
+                                      na = c(""))
+
+category_colours <- c(
+  "Unedited" = "steelblue",
+  "Intended only" = "forestgreen",
+  "Unintended only" = "goldenrod",
+  "Intended + unintended" = "darkorange3",
+  "Other" = "grey65",
+  "LowQual" = "grey35",
+  "No intended site" = "black"
+)
+
+facet_by_group <- function() {
+  list(facet_grid(rows = vars(group), scales = "free_y", space = "free_y"),
+       theme_minimal(),
+       theme(strip.text.y = element_text(angle = 0)))
+}
+```
+
+# Overview
+
+```{r overview, results="asis"}
+libs <- unique(samples$library)
+oligo_counts <- vapply(libs, function(l) {
+  p <- file.path(reference_dir, paste0(l, ".oligos.tsv"))
+  if (file.exists(p)) nrow(read_table(p)) else NA_integer_
+}, integer(1))
+cat("- **Output folder:** `", params$output_dir, "`\n", sep = "")
+cat("- **Samples:** ", n_samples, " in ", n_groups, " group(s)",
+    if (has_plasmid) paste0(", of which ", nrow(plasmid_samples), " plasmid (never-edited background)") else
+      ", no plasmid sample", "\n", sep = "")
+cat("- **Libraries (reference tables):** ", length(libs), "; oligos per library: ",
+    paste0(libs, " = ", oligo_counts, collapse = ", "), "\n", sep = "")
+cat("- **Quality cuts used:** base quality in the sequencing reads is judged at the read level",
+    " (intended call) and, more strictly, for calling unintended sites; coverage filter: at least ",
+    min_assigned_reads, " MUT + WT reads per oligo; unintended-edit figures: non-reference frequency at least ",
+    min_alt_af, ".\n", sep = "")
+```
+
+## Automatic checks
+
+Warnings the pipeline raised about the samples (thresholds are in `script/make_run_summary.py`).
+
+```{r qc-flags, results="asis"}
+flags_path <- params$qc_flags
+if (!is.null(flags_path) && nzchar(flags_path) && file.exists(flags_path)) {
+  flags <- read_tsv(flags_path, show_col_types = FALSE, col_types = cols(.default = "c"))
+  warn <- flags %>% filter(severity == "warning")
+  info <- flags %>% filter(severity == "info")
+  if (nrow(warn) == 0) cat("- No problem was found by the automatic checks.\n")
+  for (i in seq_len(nrow(warn))) {
+    cat("- **", warn$sample[i], "** (", warn$flag[i], "): ", warn$message[i], ". *What to try:* ",
+        warn$suggested_action[i], ".\n", sep = "")
+  }
+  for (i in seq_len(nrow(info))) {
+    cat("- Note: ", info$message[i], ". ", info$suggested_action[i], ".\n", sep = "")
+  }
+} else {
+  cat("- The automatic checks were not run for this report.\n")
+}
+```
+
+## Glossary
+
+- **Oligo / barcode:** one library member, identified in the reads by its 12-base barcode.
+- **Reporter:** the 70-base sensor sequence of an oligo, where the edit is read out.
+- **MUT / WT / Other / LowQual:** reads carrying all of the intended edit / none of it / a different
+  or partial change at the intended sites / too low base quality there to call.
+- **Edit efficiency:** MUT / (MUT + WT) for one oligo; **covered** means MUT + WT reaches the
+  coverage filter above.
+- **Unintended edit:** a reporter position, other than the intended site, where enough reads differ
+  from the reference (see the thresholds in the *Unintended edits* section).
+- **Read categories:** unedited, intended only, unintended only, intended + unintended (defined in the
+  *Unintended edits* section).
+- **Plasmid:** a library sample made before any editing; sites also seen there are more likely
+  synthesis or sequencing artefacts than editing byproducts.
+- **Group:** the sample sheet's `group` column, or the reference library when there is none.
+
+# Samples
+
+```{r sample-table}
+samples %>%
+  arrange(group, sample) %>%
+  # without a group column, group is just the library again
+  select(sample, any_of(if (has_group) "group"), library,
+         any_of(if (has_plasmid) c(plasmid = "is_plasmid"))) %>%
+  kable("html", caption = paste(n_samples, "samples in", n_groups, "group(s)")) %>%
+  kable_styling(full_width = FALSE, position = "left", font_size = 12) %>%
+  scroll_box(width = "100%", height = if (n_samples > 15) "400px" else NULL)
+```
+
+# Reference
+
+`make_oligo_reference.py` locates each part of every oligo and classifies the reporter positions
+that differ between alleles:
+
+- **intended**: `wt_reporter != mut_reporter`. The expected edited base is `mut_reporter`'s,
+  except where the pegRNA's extension writes a third base; `FINAL_OLIGO` is what was synthesised,
+  so the extension's base is used and the site is **RTT-corrected**.
+- **masked**: `wt == mut`, but the extension writes a different base, typically a silent
+  PAM-disrupting edit. Not part of the readout and never called as an unintended edit.
+
+Both are N in the mapping reference, so the aligner cannot prefer either allele there.
+
+```{r reference-summary}
+libraries <- unique(samples$library)
+oligo_tables <- map(set_names(libraries), ~ read_table(file.path(reference_dir, paste0(.x, ".oligos.tsv"))))
+site_tables <- map(set_names(libraries), ~ read_table(file.path(reference_dir, paste0(.x, ".sites.tsv"))))
+
+imap_dfr(oligo_tables, function(o, lib) {
+  tibble(
+    library = lib,
+    oligos = nrow(o),
+    designs = n_distinct(o$sequence_name),
+    `intended sites` = sum(o$n_intended),
+    `median intended / oligo` = median(o$n_intended),
+    `masked sites` = sum(o$n_masked),
+    `oligos with masked site` = sum(o$n_masked > 0),
+    `RTT-corrected sites` = sum(o$n_rtt_corrected),
+    `extension not located` = sum(is.na(o$extension_start)),
+    `oligos with notes` = sum(!is.na(o$notes) & o$notes != "")
+  )
+}) %>%
+  kable("html", caption = "Reference build, per library") %>%
+  kable_styling(full_width = FALSE, position = "left", font_size = 12)
+```
+
+Oligos the reference build flagged. They are kept, but their calls are worth a second look:
+a large number of intended sites usually means `wt_reporter` and `mut_reporter` are out of
+register in the reference table rather than a real multi-base edit.
+
+```{r reference-notes}
+noted <- imap_dfr(oligo_tables, ~ mutate(.x, library = .y)) %>%
+  filter(!is.na(notes), notes != "") %>%
+  select(library, barcode, sequence_name, n_intended, n_masked, notes)
+if (nrow(noted)) {
+  noted %>%
+    kable("html", caption = "Oligos with notes") %>%
+    kable_styling(full_width = FALSE, position = "left", font_size = 12) %>%
+    scroll_box(width = "100%", height = if (nrow(noted) > 15) "400px" else NULL)
+} else {
+  cat("No oligo was flagged.")
+}
+```
+
+# Mapping
+
+```{r load-samples}
+# bowtie2's alignment summary, written to <sample>.bowtie2.log by the map_r1 rule.
+parse_bowtie2_log <- function(path) {
+  lines <- trimws(readLines(path))
+  first_int <- function(pattern) {
+    hit <- grep(pattern, lines, value = TRUE)[1]
+    if (is.na(hit)) NA_real_ else as.numeric(sub(" .*", "", hit))
+  }
+  tibble(input_reads = first_int("reads; of these"),
+         aligned_0 = first_int("aligned 0 times"),
+         aligned_1 = first_int("aligned exactly 1 time"),
+         aligned_multi = first_int("aligned >1 times"))
+}
+
+load_sample <- function(sample) {
+  prefix <- file.path(demux_dir, sample)
+  read_stats <- read_tsv(paste0(prefix, ".read_stats.tsv"), col_names = c("metric", "count"),
+                         show_col_types = FALSE)
+  stat <- function(key) sum(read_stats$count[read_stats$metric == key])
+  barcodes <- read_table(paste0(prefix, ".intended.tsv")) %>%
+    mutate(
+      assigned = MUT + WT,
+      # MUT / (MUT + WT): the edit efficiency used throughout
+      edit_efficiency = ifelse(assigned > 0, MUT / assigned, NA),
+      edit_efficiency_with_other = ifelse(assigned + Other > 0, MUT / (assigned + Other), NA),
+      # MUT reads carrying a called unintended edit leave the numerator, not the denominator
+      edit_efficiency_clean = ifelse(assigned > 0, intended_only / assigned, NA),
+      unintended_reads = unintended_only + intended_and_unintended
+    )
+  used <- stat("used")
+  called <- sum(barcodes$MUT + barcodes$WT + barcodes$Other + barcodes$LowQual)
+  # Every BAM record ends in exactly one outcome; used reads are split by their call.
+  # "rescued" is a subset of used, so it is not an outcome of its own.
+  outcomes <- tibble(
+    outcome = c("Used: WT or MUT", "Used: Other", "Used: LowQual", "Used: no intended site",
+                "reporter_incomplete", "barcode_fail", "low_mapq",
+                "secondary_or_supplementary", "oligo_skipped", "unmapped"),
+    count = c(sum(barcodes$assigned), sum(barcodes$Other), sum(barcodes$LowQual), used - called,
+              stat("reporter_incomplete"), stat("barcode_fail"), stat("low_mapq"),
+              stat("secondary_or_supplementary"), stat("oligo_skipped"), stat("unmapped"))
+  )
+  sites <- read_table(paste0(prefix, ".unintended_edits.tsv"))
+  tibble(sample = sample,
+         parse_bowtie2_log(file.path(mapping_dir, paste0(sample, ".bowtie2.log"))),
+         records = sum(outcomes$count),
+         used = used,
+         rescued = stat("rescued"),
+         barcodes = list(barcodes), outcomes = list(outcomes), sites = list(sites))
+}
+
+per_sample <- map_dfr(samples$sample, load_sample) %>%
+  left_join(samples %>% select(sample, group, library), by = "sample") %>%
+  mutate(used_rate = used / records)
+
+sample_levels <- per_sample %>% arrange(group, desc(used_rate)) %>% pull(sample)
+order_samples <- function(df) mutate(df, sample = factor(sample, levels = rev(sample_levels)))
+per_sample <- order_samples(per_sample)
+
+barcode_long <- per_sample %>% select(sample, group, library, barcodes) %>% unnest(barcodes) %>%
+  order_samples()
+sites_long <- per_sample %>% select(sample, group, library, sites) %>% unnest(sites) %>%
+  order_samples()
+```
+
+Reads in the FASTQ against what bowtie2 did with them. bowtie2's "aligned > 1 times" is the
+norm here and not a problem: barcode replicates of one design share everything but the barcode,
+so most reads have a second, worse hit. Which oligo a read belongs to is settled by the barcode
+check below, not by uniqueness.
+
+```{r mapping-table}
+per_sample %>%
+  transmute(sample, group,
+            `input reads` = input_reads,
+            `aligned %` = 100 * (1 - aligned_0 / input_reads),
+            `aligned once %` = 100 * aligned_1 / input_reads,
+            `aligned > 1 times %` = 100 * aligned_multi / input_reads,
+            `used reads` = used,
+            `used %` = 100 * used / input_reads) %>%
+  arrange(group, sample) %>%
+  kable("html", digits = 1, format.args = list(big.mark = ","),
+        caption = "Mapping and used reads per sample") %>%
+  kable_styling(full_width = FALSE, position = "left", font_size = 12) %>%
+  scroll_box(width = "100%", height = if (n_samples > 15) "450px" else NULL)
+```
+
+## Read outcomes
+
+Every BAM record ends in exactly one outcome. `demux_bam.py`'s filters apply in this order:
+`secondary_or_supplementary`; `low_mapq` (MAPQ below `--min_mapq`; with bowtie2 only exact ties
+to another oligo); `barcode_fail` (the barcode is clipped, or has more than `--max_bc_mismatch`
+mismatched / inserted / deleted bases); `reporter_incomplete` (the alignment stops more than
+`--max_rep_clip_rescue` bases before the reporter's end). Used reads are split by their call at
+the intended sites. `unmapped` and `oligo_skipped` (contig not in the reference) come from the
+BAM index. The same outcome is on every read of `<sample>.tagged.bam` as its `fs` tag.
+
+```{r outcome-plot, fig.height=per_sample_height, fig.width=9}
+outcome_colours <- c(
+  "Used: WT or MUT" = "forestgreen", "Used: Other" = "darkseagreen3",
+  "Used: LowQual" = "grey65", "Used: no intended site" = "black",
+  "reporter_incomplete" = "plum3", "barcode_fail" = "firebrick", "low_mapq" = "goldenrod",
+  "secondary_or_supplementary" = "lightsalmon", "oligo_skipped" = "grey15", "unmapped" = "grey40"
+)
+outcome_long <- per_sample %>%
+  select(sample, group, outcomes) %>%
+  unnest(outcomes) %>%
+  group_by(sample) %>%
+  mutate(proportion = count / sum(count)) %>%
+  ungroup() %>%
+  # outcomes that never happen in this run only clutter the legend
+  group_by(outcome) %>% filter(sum(count) > 0) %>% ungroup() %>%
+  mutate(outcome = factor(outcome, levels = names(outcome_colours)))
+
+ggplot(outcome_long, aes(x = sample, y = proportion, fill = outcome)) +
+  geom_col() +
+  coord_flip() +
+  facet_by_group() +
+  scale_fill_manual(values = outcome_colours) +
+  labs(title = "Read outcome by sample", x = NULL, y = "Proportion of BAM records", fill = NULL)
+```
+
+# Barcode coverage
+
+Used reads per barcode. Every oligo in the reference has a row, so barcodes with no used reads
+are counted too. The Gini index is computed on log2(used reads) over the barcodes that have any,
+as MAGeCK does: 0 is perfectly even, and it rises as a few barcodes take most of the reads.
+
+```{r coverage-table}
+coverage_summary <- barcode_long %>%
+  group_by(sample, group) %>%
+  summarise(barcodes = n(),
+            `no reads` = sum(reads_used == 0),
+            `median reads` = median(reads_used),
+            gini = Gini(log2(reads_used[reads_used > 0])),
+            `pass coverage filter` = sum(assigned >= min_assigned_reads),
+            .groups = "drop") %>%
+  mutate(`% pass` = 100 * `pass coverage filter` / barcodes)
+
+coverage_summary %>%
+  arrange(group, sample) %>%
+  kable("html", digits = 2, format.args = list(big.mark = ","),
+        caption = paste0("Barcode coverage; coverage filter = MUT + WT >= ", min_assigned_reads)) %>%
+  kable_styling(full_width = FALSE, position = "left", font_size = 12) %>%
+  scroll_box(width = "100%", height = if (n_samples > 15) "450px" else NULL)
+```
+
+```{r coverage-plot, fig.height=per_sample_height, fig.width=9}
+ggplot(barcode_long %>% filter(reads_used > 0), aes(x = sample, y = reads_used)) +
+  geom_boxplot(outlier.size = 0.3, fill = "slateblue", alpha = 0.3) +
+  geom_hline(yintercept = min_assigned_reads, linetype = "dashed", colour = "grey30") +
+  scale_y_log10(labels = scales::label_comma()) +
+  coord_flip() +
+  facet_by_group() +
+  labs(title = "Used reads per barcode (barcodes with any)",
+       subtitle = paste0("Dashed line: the coverage filter (", min_assigned_reads,
+                         " MUT + WT reads; used reads also include Other / LowQual)"),
+       x = NULL, y = "Used reads per barcode (log scale)")
+```
+
+# Edit efficiency
+
+Per barcode, among barcodes passing the coverage filter (MUT + WT >= `r min_assigned_reads`),
+computed three ways:
+
+- **MUT / (MUT + WT)**: the edit efficiency used elsewhere in this report.
+- **MUT / (MUT + WT + Other)**: also counts reads with a partial or different edit at the
+  intended sites in the denominator.
+- **Intended only / (MUT + WT)**: only MUT reads without a called unintended edit count as
+  edited.
+
+```{r efficiency-plot, fig.height=per_sample_height, fig.width=13}
+barcodes_covered <- barcode_long %>% filter(assigned >= min_assigned_reads)
+
+efficiency_methods <- c("MUT / (MUT + WT)", "MUT / (MUT + WT + Other)", "Intended only / (MUT + WT)")
+barcodes_covered %>%
+  select(sample, group, edit_efficiency, edit_efficiency_with_other, edit_efficiency_clean) %>%
+  pivot_longer(-c(sample, group), names_to = "method", values_to = "efficiency") %>%
+  filter(!is.na(efficiency)) %>%
+  mutate(method = factor(efficiency_methods[match(method, c("edit_efficiency",
+                                                            "edit_efficiency_with_other",
+                                                            "edit_efficiency_clean"))],
+                         levels = efficiency_methods)) %>%
+  ggplot(aes(x = sample, y = efficiency)) +
+  geom_violin(fill = "forestgreen", alpha = 0.25, colour = NA, scale = "width") +
+  geom_boxplot(width = 0.15, outlier.shape = NA, fill = NA, linewidth = 0.3) +
+  coord_flip() +
+  facet_grid(rows = vars(group), cols = vars(method), scales = "free_y", space = "free_y") +
+  theme_minimal() +
+  theme(strip.text.y = element_text(angle = 0)) +
+  labs(title = "Edit efficiency per barcode", x = NULL, y = "Edit efficiency")
+```
+
+## Agreement between barcode replicates
+
+Each design (`sequence_name`) is usually synthesised with several barcodes. They should give the
+same edit efficiency, so how far they agree is a check on the counting itself: each covered
+barcode is compared with the mean of the other covered barcodes of its design in the same sample.
+A low correlation in one sample, but not in the others, points at that sample rather than at the
+designs. Read the correlation together with the median difference: where most barcodes sit near
+0 (before editing`r if_plasmid(", or a plasmid")`) or near 1, there is little spread left to correlate, and a low
+`pearson` with a small median difference still means the replicates agree.
+
+```{r replicate-agreement}
+replicates <- barcodes_covered %>%
+  filter(!is.na(edit_efficiency)) %>%
+  group_by(sample, group, sequence_name) %>%
+  filter(n() >= 2) %>%
+  mutate(sibling_mean = (sum(edit_efficiency) - edit_efficiency) / (n() - 1)) %>%
+  ungroup()
+
+if (nrow(replicates)) {
+  replicates %>%
+    group_by(sample, group) %>%
+    summarise(designs = n_distinct(sequence_name), barcodes = n(),
+              pearson = cor(edit_efficiency, sibling_mean),
+              `median |difference|` = median(abs(edit_efficiency - sibling_mean)),
+              .groups = "drop") %>%
+    arrange(group, sample) %>%
+    kable("html", digits = 3,
+          caption = "Barcode vs mean of its sibling barcodes (designs with >= 2 covered barcodes)") %>%
+    kable_styling(full_width = FALSE, position = "left", font_size = 12) %>%
+    scroll_box(width = "100%", height = if (n_samples > 15) "450px" else NULL)
+} else {
+  cat("No design has two or more barcodes passing the coverage filter in any sample.")
+}
+```
+
+```{r replicate-plot, fig.width=10, fig.height=min(30, 2.6 * ceiling(n_samples / 4)), eval=nrow(replicates) > 0}
+ggplot(replicates, aes(x = sibling_mean, y = edit_efficiency)) +
+  geom_abline(linetype = "dashed", colour = "grey50") +
+  geom_point(size = 0.4, alpha = 0.3) +
+  facet_wrap(~ sample, ncol = 4) +
+  coord_equal(xlim = c(0, 1), ylim = c(0, 1)) +
+  theme_minimal() +
+  theme(strip.text = element_text(size = 7)) +
+  labs(title = "Edit efficiency: barcode vs its siblings", x = "Mean of the sibling barcodes",
+       y = "Barcode")
+```
+
+# Unintended edits
+
+For each barcode, the whole reporter is piled up over the used reads. Intended and masked
+positions are never called; at every other position, a non-reference base, deletion or insertion
+present in at least `--min_alt_reads` reads and at least `--min_alt_af` of the depth is an
+**unintended edit** (in the pileup, bases below `--min_baseq_unintended` count as N and are not
+counted). Each WT or MUT read is then put in one of four categories by whether it is
+non-reference at any **called** site of its barcode, using the lenient `--min_baseq` for the
+read's own bases; a mismatch anywhere else is taken as sequencing error.
+
+| Category | Intended sites | Called unintended sites |
+|---|---|---|
+| Unedited | all WT | all reference |
+| Intended only | all MUT | all reference |
+| Unintended only | all WT | >= 1 non-reference |
+| Intended + unintended | all MUT | >= 1 non-reference |
+
+`Other` and `LowQual` reads are not split. Each read's category is its `rc` tag in
+`<sample>.tagged.bam`, and its call at the intended sites its `ic` tag.
+
+The calls do not tell an editing byproduct from a synthesis error in the oligo pool or a
+systematic sequencing artefact. A site called in many samples`r if_plasmid(", or in a sample never exposed to the editor,")`
+is more likely one of the latter (see *Recurrent sites*).
+
+## Read categories
+
+```{r category-plot, fig.height=per_sample_height, fig.width=9}
+barcode_long %>%
+  group_by(sample, group) %>%
+  summarise(`Unedited` = sum(unedited), `Intended only` = sum(intended_only),
+            `Unintended only` = sum(unintended_only),
+            `Intended + unintended` = sum(intended_and_unintended),
+            Other = sum(Other), LowQual = sum(LowQual),
+            `No intended site` = sum(reads_used) - sum(MUT + WT + Other + LowQual),
+            .groups = "drop") %>%
+  pivot_longer(-c(sample, group), names_to = "category", values_to = "reads") %>%
+  group_by(category) %>% filter(sum(reads) > 0) %>% ungroup() %>%
+  group_by(sample) %>% mutate(proportion = reads / sum(reads)) %>% ungroup() %>%
+  mutate(category = factor(category, levels = names(category_colours))) %>%
+  ggplot(aes(x = sample, y = proportion, fill = category)) +
+  geom_col() +
+  coord_flip() +
+  facet_by_group() +
+  scale_fill_manual(values = category_colours) +
+  labs(title = "Read categories (all used reads)", x = NULL, y = "Proportion of used reads",
+       fill = NULL)
+```
+
+## Called sites
+
+`% of covered` uses only barcodes passing the coverage filter as the denominator. That is the
+fairer comparison between samples: a barcode with few reads cannot reach `--min_alt_reads`, so
+can never be called, and would dilute the rate of a sample that lost barcodes.
+
+```{r site-table}
+barcode_long %>%
+  group_by(sample, group) %>%
+  summarise(barcodes = n(),
+            `with a call` = sum(n_unintended_sites > 0),
+            covered = sum(assigned >= min_assigned_reads),
+            `covered with a call` = sum(assigned >= min_assigned_reads & n_unintended_sites > 0),
+            sites = sum(n_unintended_sites),
+            `sites in extension window` = sum(n_unintended_sites_in_window),
+            `unintended read %` = 100 * sum(unintended_reads) / sum(assigned),
+            .groups = "drop") %>%
+  mutate(`% of covered` = 100 * `covered with a call` / covered) %>%
+  arrange(group, sample) %>%
+  kable("html", digits = 2, format.args = list(big.mark = ","),
+        caption = "Called unintended sites per sample") %>%
+  kable_styling(full_width = FALSE, position = "left", font_size = 12) %>%
+  scroll_box(width = "100%", height = if (n_samples > 15) "450px" else NULL)
+```
+
+```{r plasmid-status, eval=nrow(sites_long) > 0}
+# Annotate every called site (always); plasmid_status is only meaningful with a plasmid.
+plasmid_sites <- sites_long %>%
+  filter(sample %in% plasmid_samples$sample) %>%
+  distinct(library, barcode, pos) %>%
+  mutate(in_plasmid = TRUE)
+status_levels <- c("Not called in plasmid", "Also called in plasmid", "Plasmid sample",
+                   "No plasmid for this library")
+status_colours <- setNames(c("darkorange3", "grey60", "steelblue", "slateblue"), status_levels)
+
+reporter_start <- imap_dfr(oligo_tables, ~ transmute(.x, library = .y, barcode, reporter_start))
+sites_long <- sites_long %>%
+  left_join(plasmid_sites, by = c("library", "barcode", "pos")) %>%
+  left_join(barcode_long %>% select(sample, barcode, extension_window), by = c("sample", "barcode")) %>%
+  left_join(reporter_start, by = c("library", "barcode")) %>%
+  mutate(
+    plasmid_status = factor(case_when(
+      sample %in% plasmid_samples$sample ~ "Plasmid sample",
+      !library %in% plasmid_samples$library ~ "No plasmid for this library",
+      coalesce(in_plasmid, FALSE) ~ "Also called in plasmid",
+      TRUE ~ "Not called in plasmid"), levels = status_levels),
+    # extension_window is "first-last", 1-based inclusive, in oligo coordinates
+    window_pos = pos - as.integer(sub("-.*", "", extension_window)),
+    window_end_pos = pos - as.integer(sub(".*-", "", extension_window)),
+    reporter_pos = pos - reporter_start + 1,
+    region = factor(ifelse(in_extension_window, "Inside extension window",
+                           "Outside extension window"),
+                    levels = c("Inside extension window", "Outside extension window")),
+    change = ifelse(top_alt %in% c("del", "ins"), top_alt, paste0(ref, ">", top_alt)),
+    # panels in the same order as the other per-sample plots, top to bottom
+    sample = factor(sample, levels = sample_levels)
+  )
+
+```
+
+```{r plasmid-table, results="asis", eval=has_plasmid && nrow(sites_long) > 0}
+cat("### Plasmid background\n\n",
+    "Each called site of a sample is checked against the plasmid sample(s) of the same library: a\n",
+    "site (barcode x position) also called in the plasmid was there before editing, so is more likely\n",
+    "a synthesis error or a systematic artefact than an editing byproduct.\n\n", sep = "")
+compared <- c("Not called in plasmid", "Also called in plasmid")
+sites_long %>%
+  filter(plasmid_status %in% compared) %>%
+  mutate(plasmid_status = as.character(plasmid_status)) %>%
+  count(sample, group, plasmid_status) %>%
+  # both statuses as columns even when a sample has none of one (e.g. no shared site)
+  complete(nesting(sample, group), plasmid_status = compared, fill = list(n = 0L)) %>%
+  pivot_wider(names_from = plasmid_status, values_from = n, values_fill = 0) %>%
+  select(sample, group, all_of(compared)) %>%
+  mutate(`% also in plasmid` = 100 * `Also called in plasmid` /
+           (`Also called in plasmid` + `Not called in plasmid`)) %>%
+  arrange(group, sample) %>%
+  kable("html", digits = 1, caption = "Called sites of each sample, against its library's plasmid") %>%
+  kable_styling(full_width = FALSE, position = "left", font_size = 12) %>%
+  scroll_box(width = "100%", height = if (n_samples > 15) "450px" else NULL) %>%
+  cat()
+```
+
+Share of barcodes with at least one called unintended site with alt_af >= `r min_alt_af`
+(the report's `min_alt_af`), among barcodes passing the coverage filter
+(MUT + WT >= `r min_assigned_reads`). `r if_plasmid("Whether a site is also called in the plasmid is always judged at the calling threshold, so a raised threshold does not let a plasmid site through as new. On the right, a site also called in the library's plasmid does not count: a barcode whose called sites are all in the plasmid counts as having no unintended edit, since those sites were there before editing. Plasmid samples, and samples whose library has no plasmid in this run, have no bar on the right; a plasmid's bar on the left is the background level.")`
+
+```{r barcode-unintended-plot, fig.height=per_sample_height, fig.width=10, eval=nrow(sites_long) > 0}
+barcode_panels <- c("All called sites", "Excluding sites also called in plasmid")
+comparable <- samples %>% filter(!is_plasmid, library %in% plasmid_samples$library) %>% pull(sample)
+
+# Per sample x barcode: any site at alt_af >= af, and any such site the plasmid lacks.
+# plasmid_status was set from the plasmid's sites at the calling threshold.
+barcode_flags_at <- function(af) {
+  sites_long %>%
+    filter(alt_af >= af) %>%
+    mutate(sample = as.character(sample)) %>%
+    group_by(sample, barcode) %>%
+    summarise(any_site = TRUE,
+              any_not_in_plasmid = any(plasmid_status == "Not called in plasmid"),
+              .groups = "drop")
+}
+barcode_flags <- barcode_flags_at(min_alt_af)
+
+barcode_unintended <- barcode_long %>%
+  filter(assigned >= min_assigned_reads) %>%
+  transmute(sample = as.character(sample), group, barcode) %>%
+  left_join(barcode_flags, by = c("sample", "barcode")) %>%
+  mutate(across(c(any_site, any_not_in_plasmid), ~ coalesce(.x, FALSE))) %>%
+  group_by(sample, group) %>%
+  summarise(covered = n(),
+            all = 100 * mean(any_site),
+            not_in_plasmid = if (sample[1] %in% comparable) 100 * mean(any_not_in_plasmid) else NA_real_,
+            .groups = "drop") %>%
+  pivot_longer(c(all, not_in_plasmid), names_to = "panel", values_to = "pct") %>%
+  filter(!is.na(pct)) %>%
+  mutate(panel = factor(barcode_panels[match(panel, c("all", "not_in_plasmid"))], levels = barcode_panels),
+         # bottom-to-top in the same order as the other per-sample bar plots
+         sample = factor(sample, levels = rev(sample_levels)))
+
+ggplot(barcode_unintended, aes(x = sample, y = pct, fill = panel)) +
+  geom_col(width = 0.75, show.legend = FALSE) +
+  geom_text(aes(label = sprintf("%.1f", pct)), hjust = -0.15, size = 3) +
+  coord_flip() +
+  facet_grid(rows = vars(group), cols = vars(panel), scales = "free_y", space = "free_y") +
+  scale_fill_manual(values = setNames(c("grey55", "darkorange3"), barcode_panels)) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.15))) +
+  theme_minimal() +
+  theme(strip.text.y = element_text(angle = 0)) +
+  labs(title = "Barcodes with an unintended edit",
+       subtitle = paste0("Barcodes with MUT + WT >= ", min_assigned_reads,
+                         " that have >= 1 called unintended site with alt_af >= ", min_alt_af),
+       x = NULL, y = "% of covered barcodes")
+```
+
+How much of each library is left if every barcode with an unintended edit in **any edited
+sample of the same group** is removed (a group is the sample sheet's `group` column, or the
+library when there is none, so samples of one group remove barcodes for that group only, even
+if another group uses the same library)`r if_plasmid(", under the same two rules as above: any called site, or only sites the plasmid of the library does not share. The plasmid samples themselves are not used to remove barcodes")`.
+A barcode that was below the coverage filter in some
+edited sample of the group could not be fully checked there, so the barcodes kept are split by
+whether they were covered in every edited sample of the group. The right panel counts designs (`sequence_name`)
+with at least one barcode kept.
+
+```{r barcodes-left-plot, fig.height=max(3, 1.4 * n_edited_groups + 1.2), fig.width=11, eval=nrow(sites_long) > 0}
+fate_levels <- c("Kept, covered in every edited sample", "Kept, not covered in every edited sample",
+                 "Removed")
+fate_colours <- setNames(c("forestgreen", "darkseagreen2", "grey60"), fate_levels)
+
+# Facet label for a group: the group, with its library when they differ.
+screen_label <- function(group, library) ifelse(group == library, group, paste0(group, "\n(", library, ")"))
+
+# Per barcode, across the edited (non-plasmid) samples of its group in this run.
+barcode_fate <- barcode_long %>%
+  filter(!as.character(sample) %in% plasmid_samples$sample) %>%
+  transmute(sample = as.character(sample), screen = screen_label(group, library), library,
+            barcode, sequence_name,
+            covered = assigned >= min_assigned_reads) %>%
+  left_join(barcode_flags, by = c("sample", "barcode")) %>%
+  mutate(across(c(any_site, any_not_in_plasmid), ~ coalesce(.x, FALSE))) %>%
+  group_by(screen, library, barcode, sequence_name) %>%
+  summarise(all_covered = all(covered),
+            hit_all = any(any_site),
+            hit_not_in_plasmid = any(any_not_in_plasmid),
+            .groups = "drop") %>%
+  pivot_longer(c(hit_all, hit_not_in_plasmid), names_to = "rule", values_to = "hit") %>%
+  mutate(rule = factor(barcode_panels[match(rule, c("hit_all", "hit_not_in_plasmid"))],
+                       levels = barcode_panels),
+         fate = factor(case_when(hit ~ "Removed",
+                                 all_covered ~ fate_levels[1],
+                                 TRUE ~ fate_levels[2]),
+                       levels = fate_levels))
+# Only libraries with a plasmid in this run have the second rule.
+barcode_fate <- barcode_fate %>%
+  filter(rule == barcode_panels[1] | library %in% plasmid_samples$library)
+
+left_long <- bind_rows(
+  barcode_fate %>% count(screen, rule, fate) %>% mutate(unit = "Barcodes"),
+  # a design is kept if any of its barcodes is; covered-everywhere wins over not
+  barcode_fate %>%
+    group_by(screen, rule, sequence_name) %>%
+    summarise(fate = if (any(fate == fate_levels[1])) fate_levels[1]
+                     else if (any(fate == fate_levels[2])) fate_levels[2] else "Removed",
+              .groups = "drop") %>%
+    count(screen, rule, fate) %>% mutate(unit = "Designs (>= 1 barcode kept)")
+) %>%
+  mutate(fate = factor(fate, levels = rev(fate_levels))) %>%
+  group_by(screen, rule, unit) %>%
+  mutate(pct = 100 * n / sum(n), total = sum(n)) %>%
+  ungroup()
+
+ggplot(left_long, aes(x = rule, y = n, fill = fate)) +
+  geom_col(width = 0.7) +
+  geom_text(aes(label = ifelse(pct >= 4, sprintf("%s (%.0f%%)", scales::comma(n), pct), "")),
+            position = position_stack(vjust = 0.5), size = 3) +
+  coord_flip() +
+  facet_grid(rows = vars(screen), cols = vars(unit), scales = "free_x") +
+  scale_fill_manual(values = fate_colours, breaks = fate_levels) +
+  scale_y_continuous(labels = scales::label_comma()) +
+  theme_minimal() +
+  theme(strip.text.y = element_text(angle = 0), legend.position = "bottom") +
+  labs(title = "Barcodes left after removing any with an unintended edit in any edited sample of the group",
+       subtitle = paste0("Unintended edit: called site with alt_af >= ", min_alt_af,
+                         "; coverage filter: MUT + WT >= ", min_assigned_reads),
+       x = NULL, y = NULL, fill = NULL)
+```
+
+### Raising the frequency threshold
+
+The two figures above, recomputed with only sites at or above a higher non-reference frequency
+(alt_af). This is a filter on the called sites, so it can only be stricter than the calling
+threshold (`--min_alt_af`); everything else (coverage filter`r if_plasmid(", plasmid comparison at the calling threshold")`) is unchanged. The read categories earlier in the report are from `demux_bam.py` and
+stay at the calling threshold. The dashed line marks the report's `min_alt_af` (`r min_alt_af`).
+
+```{r af-sweep-samples, fig.height=max(4, 1.8 * n_groups + 1.2), fig.width=12, eval=nrow(sites_long) > 0}
+af_grid <- sort(unique(c(seq(0.05, 0.5, by = 0.05), min_alt_af)))
+
+covered_long <- barcode_long %>%
+  transmute(sample = as.character(sample), group, library, barcode, sequence_name,
+            covered = assigned >= min_assigned_reads)
+
+sweep <- map_dfr(af_grid, function(af) {
+  covered_long %>%
+    left_join(barcode_flags_at(af), by = c("sample", "barcode")) %>%
+    mutate(across(c(any_site, any_not_in_plasmid), ~ coalesce(.x, FALSE)),
+           af = af)
+})
+
+# Figure 1 across thresholds: % of covered barcodes with an unintended edit, per sample.
+per_sample_sweep <- sweep %>%
+  filter(covered) %>%
+  group_by(af, sample, group, library) %>%
+  summarise(`All called sites` = 100 * mean(any_site),
+            `Excluding sites also called in plasmid` =
+              if (sample[1] %in% comparable) 100 * mean(any_not_in_plasmid) else NA_real_,
+            .groups = "drop") %>%
+  pivot_longer(all_of(barcode_panels), names_to = "rule", values_to = "pct") %>%
+  filter(!is.na(pct)) %>%
+  mutate(rule = factor(rule, levels = barcode_panels),
+         plasmid = sample %in% plasmid_samples$sample)
+
+ggplot(per_sample_sweep, aes(x = af, y = pct, group = sample, colour = plasmid)) +
+  geom_vline(xintercept = min_alt_af, linetype = "dashed", colour = "grey50") +
+  geom_line(alpha = 0.7) +
+  geom_point(size = 0.8) +
+  facet_grid(rows = vars(group), cols = vars(rule)) +
+  scale_colour_manual(values = c(`FALSE` = "darkorange3", `TRUE` = "steelblue"),
+                      labels = c(`FALSE` = "Edited sample", `TRUE` = "Plasmid")) +
+  theme_minimal() +
+  theme(strip.text.y = element_text(angle = 0), legend.position = "bottom") +
+  labs(title = "Covered barcodes with an unintended edit, by alt_af threshold",
+       subtitle = "One line per sample", x = "alt_af threshold", y = "% of covered barcodes",
+       colour = NULL)
+
+```
+
+```{r af-sweep-kept, fig.height=max(4, 2 * n_edited_groups + 1), fig.width=12, eval=nrow(sites_long) > 0}
+# Figure 2 across thresholds: barcodes / designs kept after removing any barcode with
+# an unintended edit in any edited (non-plasmid) sample of its group.
+kept_sweep <- sweep %>%
+  filter(!sample %in% plasmid_samples$sample) %>%
+  mutate(screen = screen_label(group, library)) %>%
+  group_by(af, screen, library, barcode, sequence_name) %>%
+  summarise(hit_all = any(any_site), hit_not_in_plasmid = any(any_not_in_plasmid),
+            .groups = "drop") %>%
+  pivot_longer(c(hit_all, hit_not_in_plasmid), names_to = "rule", values_to = "hit") %>%
+  mutate(rule = factor(barcode_panels[match(rule, c("hit_all", "hit_not_in_plasmid"))],
+                       levels = barcode_panels)) %>%
+  filter(rule == barcode_panels[1] | library %in% plasmid_samples$library)
+
+kept_long <- bind_rows(
+  kept_sweep %>% group_by(af, screen, rule) %>%
+    summarise(kept = sum(!hit), total = n(), .groups = "drop") %>%
+    mutate(unit = "Barcodes"),
+  kept_sweep %>% group_by(af, screen, rule, sequence_name) %>%
+    summarise(kept = any(!hit), .groups = "drop") %>%
+    group_by(af, screen, rule) %>%
+    summarise(kept = sum(kept), total = n(), .groups = "drop") %>%
+    mutate(unit = "Designs (>= 1 barcode kept)")
+) %>%
+  mutate(pct = 100 * kept / total)
+
+ggplot(kept_long, aes(x = af, y = pct, colour = rule)) +
+  geom_vline(xintercept = min_alt_af, linetype = "dashed", colour = "grey50") +
+  geom_line() +
+  geom_point(size = 1) +
+  facet_grid(rows = vars(screen), cols = vars(unit)) +
+  scale_colour_manual(values = setNames(c("grey40", "darkorange3"), barcode_panels)) +
+  scale_y_continuous(limits = c(0, 100)) +
+  theme_minimal() +
+  theme(strip.text.y = element_text(angle = 0), legend.position = "bottom") +
+  labs(title = "Kept after removing barcodes with an unintended edit in any edited sample of the group, by alt_af threshold",
+       subtitle = "Plasmid samples not used for removal; kept regardless of coverage",
+       x = "alt_af threshold", y = "% kept", colour = NULL)
+
+kept_long %>%
+  filter(round(af, 2) %in% c(0.05, 0.1, 0.2, 0.3, 0.5)) %>%
+  transmute(group = sub("\n.*", "", screen), unit, rule, af = round(af, 2),
+            kept = sprintf("%s / %s (%.0f%%)", scales::comma(kept), scales::comma(total), pct)) %>%
+  pivot_wider(names_from = af, values_from = kept, names_prefix = "alt_af >= ") %>%
+  arrange(group, unit, rule) %>%
+  kable("html", caption = "Kept after removal within each group, at selected alt_af thresholds") %>%
+  kable_styling(full_width = FALSE, position = "left", font_size = 12)
+```
+
+### Where the sites fall
+
+Position of each called site in the reporter (1 = the base after the barcode), and relative to
+the reporter window the pegRNA's extension writes over (`extension_loc_in_rep`), from either
+end: from its first base (0 = first base, negative = 5' of the window) and from its last base
+(0 = last base, positive = 3' of the window). Window lengths differ between oligos, so each of
+the two plots is sharp only at its own end of the window. One panel per sample`r if_plasmid(", coloured by whether the plasmid of the same library has the same site")`.
+
+```{r site-position-plot, fig.height=facet_height, fig.width=12, eval=nrow(sites_long) > 0}
+site_histogram <- function(x, binwidth, boundary, title, xlab) {
+  # coloured by plasmid status only when there is a plasmid to compare with
+  hist_layer <- if (has_plasmid) {
+    list(geom_histogram(aes(fill = plasmid_status), binwidth = binwidth, boundary = boundary),
+         scale_fill_manual(values = status_colours, drop = TRUE))
+  } else {
+    geom_histogram(binwidth = binwidth, boundary = boundary, fill = "grey40")
+  }
+  ggplot(sites_long, aes(x = {{ x }})) +
+    hist_layer +
+    facet_wrap(~ sample, ncol = facet_ncol, scales = "free_y") +
+    theme_minimal() +
+    theme(legend.position = "bottom", strip.text = element_text(size = 8)) +
+    labs(title = title, x = xlab, y = "Called sites", fill = NULL)
+}
+
+site_histogram(reporter_pos, 1, 0.5, "Position of called sites in the reporter",
+               "Reporter position (1 = first base after the barcode)")
+site_histogram(window_pos, 1, 0.5, "Position of called sites, relative to the extension window",
+               "Offset from the first base of the extension window")
+site_histogram(window_end_pos, 1, 0.5, "Position of called sites, relative to the extension window end",
+               "Offset from the last base of the extension window")
+```
+
+### Non-reference frequency
+
+```{r site-af-plot, fig.height=facet_height, fig.width=12, eval=nrow(sites_long) > 0}
+site_histogram(alt_af, 0.02, 0, "Non-reference frequency of called sites",
+               "alt_af (nonref / depth)")
+```
+
+## Recurrent sites
+
+Sites (barcode x position) called in the most samples of the same library, out of the samples
+of that library in this run. To check one in IGV, open that sample's `tagged.bam` at
+`<barcode>:<pos>`.
+
+```{r recurrent-sites, eval=nrow(sites_long) > 0}
+samples_per_library <- samples %>% count(library, name = "library_samples")
+recurrent <- sites_long %>%
+  group_by(library, barcode, sequence_name, pos, ref, region) %>%
+  summarise(samples_called = n_distinct(sample),
+            changes = paste(sort(unique(change)), collapse = ","),
+            `mean alt_af` = mean(alt_af),
+            .groups = "drop") %>%
+  left_join(samples_per_library, by = "library") %>%
+  mutate(locus = paste0(barcode, ":", pos))
+
+recurrent %>%
+  count(library, library_samples, samples_called, name = "sites") %>%
+  pivot_wider(names_from = samples_called, values_from = sites, values_fill = 0,
+              names_prefix = "called in ") %>%
+  kable("html", caption = "Number of sites by how many samples they were called in") %>%
+  kable_styling(full_width = FALSE, position = "left", font_size = 12)
+
+recurrent %>%
+  filter(samples_called > 1) %>%
+  arrange(desc(samples_called / library_samples), desc(`mean alt_af`)) %>%
+  head(30) %>%
+  select(library, locus, sequence_name, ref, changes, region, samples_called, library_samples,
+         `mean alt_af`) %>%
+  kable("html", digits = 3, caption = "Sites called in the most samples (top 30)") %>%
+  kable_styling(full_width = FALSE, position = "left", font_size = 11) %>%
+  scroll_box(width = "100%", height = "450px")
+```

@@ -1,0 +1,12 @@
+# The one environment you create yourself: it provides Snakemake. Everything else (bowtie2,
+# samtools, Python, R) is installed automatically into private environments on the first run.
+#   conda env create -f environment.yaml
+#   conda activate edit-pipeline
+name: edit-pipeline
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - snakemake>=8,<9
+  - snakemake-executor-plugin-slurm   # only needed for --slurm
+  - python>=3.10

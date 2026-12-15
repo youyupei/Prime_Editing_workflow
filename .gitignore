@@ -1,0 +1,7 @@
+worktrees/
+.snakemake/
+__pycache__/
+.pytest_cache/
+.claude/
+pipeline_test_output/
+results/
