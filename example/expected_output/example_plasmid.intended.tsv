@@ -1,0 +1,11 @@
+barcode	sequence_name	intended_sites	masked_sites	rtt_corrected_sites	extension_window	reads_used	MUT	WT	Other	LowQual	unedited	intended_only	unintended_only	intended_and_unintended	mut_freq	mut_freq_wt_mut_only	n_unintended_sites	n_unintended_sites_in_window
+ACGTCAGCACGA	design1	160:T>A	168		150-184	157	0	157	0	0	157	0	0	0	0.0	0.0	0	0
+GCTAAAGACAAT	design1	160:T>A	168		150-184	103	0	102	0	1	102	0	0	0	0.0	0.0	0	0
+AACTTGTTGGCC	design2	162:A>C			150-184	107	0	107	0	0	107	0	0	0	0.0	0.0	0	0
+CAGTGTGAATCG	design2	162:A>C			150-184	132	0	131	0	1	131	0	0	0	0.0	0.0	0	0
+CTTAAGGGTTAA	design3	161:G>A	169		150-184	144	0	144	0	0	144	0	0	0	0.0	0.0	0	0
+GTAAGTGTGATG	design3	161:G>A	169		150-184	184	0	183	0	1	183	0	0	0	0.0	0.0	0	0
+CATACGCCTTTA	design4	168:A>C			150-184	164	0	163	0	1	163	0	0	0	0.0	0.0	0	0
+CTTGCTGTGTCC	design4	168:A>C			150-184	132	0	132	0	0	132	0	0	0	0.0	0.0	0	0
+ACCCCATCGGAC	design5	165:G>T	173		150-184	150	0	150	0	0	150	0	0	0	0.0	0.0	0	0
+CAGAACTCGGGT	design5	165:G>T	173		150-184	138	0	137	0	1	137	0	0	0	0.0	0.0	0	0

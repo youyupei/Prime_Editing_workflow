@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+- `example/`: small MOCK (simulated) data set (reference table, two R1 FASTQs, sample sheet, expected
+  output tables) with `example/README.md` documenting the expected output and run time.
+- `run_pipeline.sh --example`: runs the example and checks it (`tests/check_example_results.py`).
+- Quickstart: the first run is now the example; clearer pipeline-folder name; job script activates conda.
+
 ## 0.2.0
 - Easier to run: `run_pipeline.sh` wrapper (writes the config, `--check-only`, `--test`, `--slurm`,
   `--conda-prefix`, `--no-conda`, `--set key=value`), `environment.yaml` for Snakemake,

@@ -9,14 +9,14 @@ reference table → make_oligo_reference.py → masked oligo reference (intended
 R1 FASTQ        → bowtie2 --local --np 0  → demux_bam.py → count tables + tagged BAM → summary + HTML report
 ```
 
-**New here? Follow [docs/quickstart.md](docs/quickstart.md)**: install, a built-in test, your own data,
+**New here? Follow [docs/quickstart.md](docs/quickstart.md)**: install, a mock example (see [example/README.md](example/README.md)), your own data,
 troubleshooting. Questions: [docs/faq.md](docs/faq.md). Version: see `VERSION`; changes: `CHANGELOG.md`.
 
 ## In three commands
 
 ```bash
 conda env create -f environment.yaml && conda activate edit-pipeline   # once: installs Snakemake
-bash run_pipeline.sh --test                                             # check that it works (small simulated data)
+bash run_pipeline.sh --example --cores 4                                # first run: mock example data in example/ (under 1 minute)
 bash run_pipeline.sh --sample-sheet my_samples.tsv --out results --cores 8
 ```
 

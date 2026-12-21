@@ -5,7 +5,7 @@ should be comfortable typing a few commands in a terminal.
 
 ![How the pipeline works](workflow.svg)
 
-**What you will do:** install one tool (Snakemake), try the pipeline on built-in test data, then
+**What you will do:** install one tool (Snakemake), try the pipeline on the mock example data, then
 describe your own samples in a small table and run one command. The pipeline checks your inputs
 first and tells you in plain words if something is wrong.
 
@@ -26,11 +26,12 @@ treated sample of about 3 million reads each, on 8 cores; more samples take long
 
 ## 1. Get the pipeline and check the setup
 
-Go into the pipeline folder (the one containing `Snakefile` and `run_pipeline.sh`):
+Go into the pipeline folder (the one containing `Snakefile` and `run_pipeline.sh`; its name is
+whatever you cloned or were given, for example `Prime_Editing_workflow` or `AnalysisPipeline`):
 
 ```bash
-cd /path/to/AnalysisPipeline
-ls          # you should see Snakefile, run_pipeline.sh, README.md, config, docs, script
+cd /path/to/the/pipeline/folder
+ls          # you should see Snakefile, run_pipeline.sh, README.md, config, docs, example, script
 ```
 
 If you cannot write in that folder (for example it is a shared copy), copy it first and work in the
@@ -44,21 +45,29 @@ bash script/check_install.sh
 
 It prints `PASS`, `WARN` or `FAIL` for each need in the table above. Fix any `FAIL` first.
 
-## 2. Try it on test data (recommended)
+## 2. Your first run: the mock example
 
 ```bash
-bash run_pipeline.sh --test
+bash run_pipeline.sh --example --cores 4
 ```
 
-This makes a small simulated data set, runs the whole pipeline on it (a few minutes; the first time
-the tools are downloaded, which can take 5–10 more) and checks the answers. It ends with
-`N/N checks passed`. If it does, your installation works and you can run your own data. If not,
-see "If something goes wrong" below. Results of the test are in `pipeline_test_output/`; you can
-delete that folder afterwards.
+This runs the whole pipeline on the small **mock (simulated, not real)** data set in `example/`
+(two samples, 10 oligos), then checks the answers. It takes **under a minute** (the first time the
+tools are downloaded, which can take 5–10 more) and ends with `11/11 checks passed`. If it does,
+your installation works. Results are in `example_output/` (delete it afterwards if you like).
+
+`example/README.md` explains every input file (including the six-column reference table and the
+sample sheet), lists the files you should find in `example_output/` and shows the expected
+numbers, so you can compare with `example_output/results_summary.tsv`. If a check fails, see
+"If something goes wrong" below.
+
+Optional: `bash run_pipeline.sh --test` does the same on a larger simulated data set (about 5
+minutes; results in `pipeline_test_output/`).
 
 ## 3. Describe your samples
 
-Copy the example sample sheet and edit it in a text editor:
+Look at `example/example_sample_sheet.tsv` and `example/example_reference.txt` first: they are a
+working sample sheet and reference table. Then copy the example sample sheet and edit it in a text editor:
 
 ```bash
 cp config/example_sample_sheet.tsv my_samples.tsv
@@ -134,7 +143,8 @@ interrupted, run the same command again: finished steps are not repeated. All op
 | `--slurm` | submit one job per step to a SLURM cluster |
 | `--conda-prefix DIR`, `--no-conda` | where the tool environments are, or use tools already installed (see "Clusters") |
 | `--set key=value` | change a setting (see "Settings" below), can be repeated |
-| `--test` | run on simulated test data |
+| `--example` | run on the mock example data in `example/` (your first run) |
+| `--test` | run on larger simulated test data |
 
 ## 6. Look at the results
 
@@ -212,7 +222,8 @@ Do not run a big job on the login node; put it in a job script, for example `run
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=16G
 #SBATCH --time=04:00:00
-cd /path/to/AnalysisPipeline
+source "$(conda info --base)/etc/profile.d/conda.sh" && conda activate edit-pipeline   # gives the job Snakemake
+cd /path/to/the/pipeline/folder
 bash run_pipeline.sh --sample-sheet my_samples.tsv --out results --cores 8
 ```
 

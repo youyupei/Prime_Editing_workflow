@@ -1,0 +1,3 @@
+sample	severity	flag	message	suggested_action
+example_plasmid	warning	LOW_READS	only 1,412 reads in the FASTQ file	results will be noisy; check the sequencing run or the file
+example_treated	warning	LOW_READS	only 1,492 reads in the FASTQ file	results will be noisy; check the sequencing run or the file

@@ -1,0 +1,5 @@
+barcode	sequence_name	pos	ref	role	in_extension_window	depth	A	C	G	T	N	del	ins	nonref	alt_af	top_alt	unintended_call
+ACGTCAGCACGA	design1	133	T	scan	False	151	0	19	0	132	0	0	0	19	0.12582781456953643	C	True
+GCTAAAGACAAT	design1	133	T	scan	False	139	0	16	0	123	0	0	0	16	0.11510791366906475	C	True
+CTTAAGGGTTAA	design3	188	T	scan	False	172	0	0	23	149	1	0	0	23	0.13372093023255813	G	True
+GTAAGTGTGATG	design3	188	T	scan	False	131	0	0	11	120	0	0	0	11	0.08396946564885496	G	True

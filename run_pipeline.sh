@@ -13,8 +13,9 @@ Edit-calling pipeline $VERSION
 Usage:
   ./run_pipeline.sh --sample-sheet SHEET.tsv --out RESULTS_FOLDER [options]
   ./run_pipeline.sh --test [--out FOLDER]        run on small simulated data (about 5 minutes)
+  ./run_pipeline.sh --example [--out FOLDER]     run on the mock example in example/ (your first run)
 
-Required (not with --test):
+Required (not with --test or --example):
   --sample-sheet FILE   tab-separated sheet with the columns sample, fastq, reference
                         (optional: sample_type, group). See config/example_sample_sheet.tsv
   --out FOLDER          where the results are written (created if missing)
@@ -42,7 +43,7 @@ EOF
 
 die() { echo "ERROR: $*" >&2; exit 2; }
 
-SHEET="" OUT="" CORES=4 SAMPLES="" CHECK_ONLY=0 NO_REPORT=0 TEST=0 SLURM=0 USE_CONDA=1
+SHEET="" OUT="" CORES=4 SAMPLES="" CHECK_ONLY=0 NO_REPORT=0 TEST=0 EXAMPLE=0 SLURM=0 USE_CONDA=1
 PREFIX="${PIPELINE_CONDA_PREFIX:-}"
 SETS=()
 while [[ $# -gt 0 ]]; do
@@ -58,6 +59,7 @@ while [[ $# -gt 0 ]]; do
     --no-report)    NO_REPORT=1; shift;;
     --slurm)        SLURM=1; shift;;
     --test)         TEST=1; shift;;
+    --example)      EXAMPLE=1; shift;;
     --version)      echo "$VERSION"; exit 0;;
     -h|--help)      usage; exit 0;;
     *)              usage; die "unknown option: $1";;
@@ -70,7 +72,14 @@ command -v python3 >/dev/null 2>&1 || die "python3 is not available (needed for 
 
 abspath() { (cd "$(dirname "$1")" 2>/dev/null && printf '%s/%s\n' "$(pwd)" "$(basename "$1")"); }
 
-if [[ $TEST -eq 1 ]]; then
+if [[ $EXAMPLE -eq 1 ]]; then
+  [[ -n "$OUT" ]] || OUT="example_output"
+  mkdir -p "$OUT"; OUT="$(abspath "$OUT")"
+  # the committed sheet uses paths relative to the repository; write a copy with full paths
+  SHEET="$OUT/example_sample_sheet.tsv"
+  sed "s#\texample/#\t$ROOT/example/#g" "$ROOT/example/example_sample_sheet.tsv" > "$SHEET"
+  echo "== Mock example data (simulated, in $ROOT/example); sample sheet: $SHEET"
+elif [[ $TEST -eq 1 ]]; then
   [[ -n "$OUT" ]] || OUT="pipeline_test_output"
   mkdir -p "$OUT"; OUT="$(abspath "$OUT")"
   echo "== Making simulated test data in $OUT/test_data"
@@ -83,6 +92,29 @@ else
   mkdir -p "$OUT"; OUT="$(abspath "$OUT")"
   SHEET="$(abspath "$SHEET")"
 fi
+
+# Snakemake runs from the output folder, so short (relative) or ~ paths in the sheet would not be
+# found. Work from a copy whose fastq / reference paths are full paths (relative to where you run from).
+python3 - "$SHEET" "$OUT/sample_sheet_used.tsv" <<'PY'
+import os, sys
+src, dst = sys.argv[1:3]
+with open(src, newline="") as fh:
+    lines = fh.read().split("\n")
+header = lines[0].rstrip("\r").split("\t") if lines else []
+cols = [i for i, c in enumerate(header) if c.strip() in ("fastq", "reference")]
+out = []
+for n, line in enumerate(lines):
+    cells = line.split("\t")
+    if n > 0 and line.strip() and len(cells) == len(header):
+        for i in cols:
+            p = cells[i].strip()
+            if p:
+                cells[i] = os.path.abspath(os.path.expanduser(p))
+    out.append("\t".join(cells))
+with open(dst, "w") as fh:
+    fh.write("\n".join(out))
+PY
+SHEET="$OUT/sample_sheet_used.tsv"
 
 CONFIG="$OUT/config_used.yaml"
 {
@@ -123,6 +155,10 @@ if "${SM[@]}"; then
   if [[ $TEST -eq 1 ]]; then
     echo "== Checking the test results"
     python3 "$ROOT/tests/check_test_results.py" "$OUT" "$OUT/test_data"
+  fi
+  if [[ $EXAMPLE -eq 1 ]]; then
+    echo "== Checking the example results"
+    python3 "$ROOT/tests/check_example_results.py" "$OUT" "$ROOT/example"
   fi
 else
   echo
