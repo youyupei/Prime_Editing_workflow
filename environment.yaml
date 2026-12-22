@@ -8,5 +8,5 @@ channels:
   - bioconda
 dependencies:
   - snakemake>=8,<9
-  - snakemake-executor-plugin-slurm   # only needed for --slurm
+  - snakemake-executor-plugin-slurm=2.7.1   # only needed for --slurm; 2.8+ needs Snakemake 9 and breaks every snakemake command
   - python>=3.10
